@@ -1,3 +1,5 @@
+import json
+import os
 import random
 import threading
 import time
@@ -17,7 +19,7 @@ __id__ = "history_mover"
 __name__ = "History Mover"
 __description__ = "Пересылает историю чата в другой чат по порядку, с разделителями дат"
 __author__ = "Leyzyy"
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.3.6"
 
@@ -59,7 +61,7 @@ def day_label(ts):
     return "📅 %d %s %d, %s" % (t.tm_mday, MONTHS[t.tm_mon - 1], t.tm_year, WEEKDAYS[t.tm_wday])
 
 
-def call(req, timeout=90):
+def call(req, timeout=90, notify=None):
     """Синхронный вызов сырого запроса. Возвращает (ответ, текст_ошибки)."""
     while True:
         ev = threading.Event()
@@ -81,6 +83,11 @@ def call(req, timeout=90):
                     wait = int(text.rsplit("_", 1)[1])
                 except Exception:
                     wait = 30
+                if notify is not None:
+                    try:
+                        notify("Лимит Telegram: жду %d сек" % wait)
+                    except Exception:
+                        pass
                 time.sleep(wait + 1)
                 continue  # тот же random_id - повтор безопасен
             return None, text
@@ -101,13 +108,100 @@ def rnd():
     return random.getrandbits(63)
 
 
+def state_path():
+    try:
+        from org.telegram.messenger import ApplicationLoader
+        d = str(ApplicationLoader.applicationContext.getFilesDir().getAbsolutePath())
+    except Exception:
+        import tempfile
+        d = tempfile.gettempdir()
+    return os.path.join(d, "history_mover_state.json")
+
+
 class HistoryMoverPlugin(BasePlugin):
+    def load_state(self):
+        try:
+            with open(state_path(), "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            out = {}
+            for k, v in raw.items():
+                a, b = k.split("|")
+                out[(int(a), int(b))] = v
+            return out
+        except Exception:
+            return {}
+
+    def save_state(self):
+        try:
+            raw = {"%d|%d" % k: v for k, v in self.progress.items()}
+            with open(state_path(), "w", encoding="utf-8") as f:
+                json.dump(raw, f)
+        except Exception as e:
+            self.log("save_state error: %s" % e)
+
+    def resolve_target(self):
+        """Если целевая группа стала супергруппой - её id поменялся. Переносим цель и прогресс."""
+        try:
+            mc = get_messages_controller()
+            if self.target_id and self.target_id < 0:
+                chat = mc.getChat(Long(-self.target_id))
+                mig = getattr(chat, "migrated_to", None) if chat is not None else None
+                if mig is not None:
+                    new_id = -int(mig.channel_id)
+                    old = (self.source_id, self.target_id)
+                    if old in self.progress and (self.source_id, new_id) not in self.progress:
+                        self.progress[(self.source_id, new_id)] = self.progress.pop(old)
+                    self.target_id = new_id
+                    self.save_state()
+                    self.info("Цель стала супергруппой, переключился на новый id")
+                    return
+                ch = mc.getChat(Long(-self.target_id))
+                mf = getattr(ch, "migrated_from_chat_id", 0) if ch is not None else 0
+                if mf:
+                    old = (self.source_id, -int(mf))
+                    if old in self.progress and (self.source_id, self.target_id) not in self.progress:
+                        self.progress[(self.source_id, self.target_id)] = self.progress.pop(old)
+                        self.save_state()
+        except Exception as e:
+            self.log("resolve_target error: %s" % e)
+
+    def on_resume_after(self, ctx):
+        """Контекстное меню сообщения: считать его последним уже скопированным."""
+        try:
+            msg = ctx.get("message")
+            mid = int(msg.getId())
+            date = int(msg.messageOwner.date)
+            did = int(msg.getDialogId())
+        except Exception as e:
+            self.info("Не удалось прочитать сообщение: %s" % e)
+            return
+        if not self.target_id:
+            self.info("Сначала выбери цель: открой новую группу -> меню -> «Копирование: этот чат = цель»")
+            return
+        self.source_id = did
+        self.resolve_target()
+        key = (self.source_id, self.target_id)
+        st = self.progress.setdefault(key, {"last_id": 1, "day": None, "done": 0})
+        st["last_id"] = mid
+        st["day"] = day_key(date)
+        self.save_state()
+        self.info("Продолжу после этого сообщения. Источник выбран. Теперь «Копирование: всё / продолжить» в меню чата")
+
     def on_plugin_load(self):
         self.source_id = None
         self.target_id = None
         self.stop_flag = False
         self.running = False
-        self.progress = {}
+        self.progress = self.load_state()
+
+        self.add_menu_item(
+            MenuItemData(
+                menu_type=MenuItemType.MESSAGE_CONTEXT_MENU,
+                item_id="hm_resume",
+                text="Копирование: продолжить после этого сообщения",
+                on_click=self.on_resume_after,
+            )
+        )
 
         items = [
             ("hm_src", "Копирование: этот чат = источник", self.on_set_source),
@@ -178,6 +272,7 @@ class HistoryMoverPlugin(BasePlugin):
 
     def on_reset(self, ctx):
         self.progress = {}
+        self.save_state()
         self.info("Прогресс сброшен")
 
     def start(self, limit):
@@ -190,6 +285,7 @@ class HistoryMoverPlugin(BasePlugin):
         if self.source_id == self.target_id:
             self.info("Источник и цель совпадают")
             return
+        self.resolve_target()
         self.stop_flag = False
         self.running = True
         threading.Thread(target=self.worker, args=(limit,), daemon=True).start()
@@ -249,6 +345,7 @@ class HistoryMoverPlugin(BasePlugin):
                 if ok:
                     st["last_id"] = run_ids[-1]
                     st["done"] += len(run_ids)
+                    self.save_state()
                 return ok
 
             for m in batch:
@@ -283,6 +380,7 @@ class HistoryMoverPlugin(BasePlugin):
                 self.info("Тест готов: переслано %d. Проверь целевой чат." % sent_now)
                 return
             st["last_id"] = max(st["last_id"], batch_max)
+            self.save_state()
             self.info("Переслано: %d" % st["done"])
             time.sleep(PAUSE)
 
@@ -296,7 +394,7 @@ class HistoryMoverPlugin(BasePlugin):
         for i in ids:
             req.id.add(Integer(i))
             req.random_id.add(Long(rnd()))
-        resp, err = call(req)
+        resp, err = call(req, notify=self.info)
         if err:
             if "FORWARDS_RESTRICTED" in err:
                 self.info("В источнике запрещена пересылка (защищённый контент)")
@@ -312,7 +410,7 @@ class HistoryMoverPlugin(BasePlugin):
         req.peer = dst_peer
         req.message = text
         req.random_id = rnd()
-        resp, err = call(req)
+        resp, err = call(req, notify=self.info)
         if err:
             self.info("Ошибка отправки разделителя: %s" % err)
             return False
