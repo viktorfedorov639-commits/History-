@@ -8,7 +8,10 @@ from base_plugin import BasePlugin, MenuItemData, MenuItemType
 from client_utils import get_messages_controller, send_request
 from java.lang import Integer, Long
 from org.telegram.tgnet import TLRPC
+from typing import Any, List
+
 from ui.bulletin import BulletinHelper
+from ui.settings import Divider, Header, Text
 
 try:
     from android_utils import run_on_ui_thread
@@ -19,7 +22,7 @@ __id__ = "history_mover"
 __name__ = "History Mover"
 __description__ = "Пересылает историю чата в другой чат по порядку, с разделителями дат"
 __author__ = "Leyzyy"
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.3.6"
 
@@ -133,6 +136,11 @@ class HistoryMoverPlugin(BasePlugin):
         try:
             with open(state_path(), "r", encoding="utf-8") as f:
                 raw = json.load(f)
+            if "progress" in raw:
+                self.source_id = raw.get("source") or self.source_id
+                self.target_id = raw.get("target") or self.target_id
+                self.last_msg = raw.get("last_msg") or ""
+                raw = raw["progress"]
             out = {}
             for k, v in raw.items():
                 a, b = k.split("|")
@@ -143,7 +151,12 @@ class HistoryMoverPlugin(BasePlugin):
 
     def save_state(self):
         try:
-            raw = {"%d|%d" % k: v for k, v in self.progress.items()}
+            raw = {
+                "progress": {"%d|%d" % k: v for k, v in self.progress.items()},
+                "source": self.source_id,
+                "target": self.target_id,
+                "last_msg": self.last_msg,
+            }
             with open(state_path(), "w", encoding="utf-8") as f:
                 json.dump(raw, f)
         except Exception as e:
@@ -202,6 +215,7 @@ class HistoryMoverPlugin(BasePlugin):
         self.target_id = None
         self.stop_flag = False
         self.running = False
+        self.last_msg = ""
         self.progress = self.load_state()
 
         self.add_menu_item(
@@ -232,9 +246,61 @@ class HistoryMoverPlugin(BasePlugin):
             )
         self.log("History Mover loaded")
 
+    # ---------- настройки плагина ----------
+    def status_lines(self):
+        key = (self.source_id, self.target_id)
+        st = self.progress.get(key)
+        lines = [
+            "Состояние: %s" % ("копирование идёт" if self.running else "не запущено"),
+            "Источник: %s" % (self.source_id or "не выбран"),
+            "Цель: %s" % (self.target_id or "не выбрана"),
+        ]
+        if st:
+            lines.append("Переслано сообщений: %d" % st.get("done", 0))
+            lines.append("Последнее id в источнике: %s" % st.get("last_id"))
+            d = st.get("day")
+            if d:
+                lines.append("Текущая дата: день %d года %d" % (d[1], d[0]))
+        else:
+            lines.append("Прогресса для этой пары чатов нет")
+        if self.last_msg:
+            lines.append("Последнее событие: %s" % self.last_msg)
+        return lines
+
+    def on_show_status(self, view=None):
+        self.resolve_target()
+        text = "\n".join(self.status_lines())
+        self.info(text)
+
+    def on_settings_start(self, view=None):
+        self.start(0)
+
+    def on_settings_stop(self, view=None):
+        self.on_stop(None)
+
+    def on_settings_reset(self, view=None):
+        self.on_reset(None)
+
+    def create_settings(self) -> List[Any]:
+        items = [Header(text="Статус (на момент открытия)")]
+        for line in self.status_lines():
+            items.append(Text(text=line))
+        items.append(Text(text="Показать статус сейчас", on_click=self.on_show_status))
+        items.append(Divider(text="Чаты выбираются в меню чата: источник и цель"))
+        items.append(Header(text="Управление"))
+        items.append(Text(text="Продолжить с последнего сообщения", accent=True, on_click=self.on_settings_start))
+        items.append(Text(text="Стоп", on_click=self.on_settings_stop))
+        items.append(Text(text="Сбросить прогресс", red=True, on_click=self.on_settings_reset))
+        return items
+
     # ---------- утилиты ----------
     def info(self, text):
         self.log(text)
+        self.last_msg = "%s %s" % (time.strftime("%H:%M:%S"), text)
+        try:
+            self.save_state()
+        except Exception:
+            pass
         try:
             if run_on_ui_thread is not None:
                 run_on_ui_thread(lambda: BulletinHelper.show_info(text))
@@ -262,12 +328,14 @@ class HistoryMoverPlugin(BasePlugin):
         did = self.dialog_id(ctx)
         if did:
             self.source_id = did
+            self.save_state()
             self.info("Источник выбран: %s" % did)
 
     def on_set_target(self, ctx):
         did = self.dialog_id(ctx)
         if did:
             self.target_id = did
+            self.save_state()
             self.info("Цель выбрана: %s" % did)
 
     def on_test(self, ctx):
