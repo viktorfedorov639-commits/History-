@@ -17,7 +17,7 @@ __id__ = "history_importer"
 __name__ = "History Importer"
 __description__ = "Переносит историю чата через официальный импорт Telegram вместе с медиа"
 __author__ = "Leyzyy"
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.3.6"
 
@@ -351,6 +351,33 @@ class HistoryImporterPlugin(BasePlugin):
         f.md5_checksum = ""
         return f
 
+    # ---------- обычную группу нужно превратить в супергруппу ----------
+    def ensure_supergroup(self, dst_peer):
+        """Импорт работает для личек и супергрупп. Обычную группу переводим в супергруппу."""
+        cn = str(dst_peer.getClass().getSimpleName())
+        if "inputPeerChat" not in cn:
+            return dst_peer
+        self.info("Целевая группа обычная, превращаю в супергруппу...")
+        req = TLRPC.TL_messages_migrateChat()
+        req.chat_id = dst_peer.chat_id
+        resp, err = call(req)
+        if err:
+            raise RuntimeError("migrateChat: %s" % err)
+        try:
+            get_messages_controller().processUpdates(resp, False)
+        except Exception:
+            pass
+        for c in jlist(getattr(resp, "chats", None)):
+            n = str(c.getClass().getSimpleName())
+            if "TL_channel" in n and "Forbidden" not in n and getattr(c, "access_hash", 0):
+                p = TLRPC.TL_inputPeerChannel()
+                p.channel_id = c.id
+                p.access_hash = c.access_hash
+                self.target_id = -c.id
+                self.info("Группа стала супергруппой, дальше работаю с ней")
+                return p
+        raise RuntimeError("не нашёл новую супергруппу после migrateChat")
+
     # ---------- основной сценарий ----------
     def run(self, test):
         mc = get_messages_controller()
@@ -368,6 +395,8 @@ class HistoryImporterPlugin(BasePlugin):
             self.info("Текст истории слишком большой для одного импорта (%d МБ)" % (len(data) // 1048576))
             return
         self.info("Сообщений: %d, медиа: %d. Проверяю формат..." % (len(lines), len(medias)))
+
+        dst_peer = self.ensure_supergroup(dst_peer)
 
         # 1. проверка формата
         chk = TLRPC.TL_messages_checkHistoryImport()
