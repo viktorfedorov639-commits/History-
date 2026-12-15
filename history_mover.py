@@ -17,7 +17,7 @@ __id__ = "history_mover"
 __name__ = "History Mover"
 __description__ = "Пересылает историю чата в другой чат по порядку, с разделителями дат"
 __author__ = "Leyzyy"
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.3.6"
 
@@ -36,6 +36,17 @@ MONTHS = [
 WEEKDAYS = [
     "понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье",
 ]
+
+
+
+def jlist(x):
+    """Java-коллекции в плагинах не итерируются напрямую - читаем через size()/get()."""
+    if x is None:
+        return []
+    try:
+        return [x.get(i) for i in range(x.size())]
+    except Exception:
+        return list(x)
 
 
 def day_key(ts):
@@ -217,7 +228,7 @@ class HistoryMoverPlugin(BasePlugin):
                 return
 
             batch = []
-            for m in list(resp.messages):
+            for m in jlist(resp.messages):
                 if m.id <= st["last_id"]:
                     continue
                 batch.append(m)

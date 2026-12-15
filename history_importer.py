@@ -17,7 +17,7 @@ __id__ = "history_importer"
 __name__ = "History Importer"
 __description__ = "Переносит историю чата через официальный импорт Telegram вместе с медиа"
 __author__ = "Leyzyy"
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.3.6"
 
@@ -31,6 +31,16 @@ TEST_MAX_MESSAGES = 300
 
 
 # ---------------------------------------------------------------- утилиты API
+
+def jlist(x):
+    """Java-коллекции в плагинах не итерируются напрямую - читаем через size()/get()."""
+    if x is None:
+        return []
+    try:
+        return [x.get(i) for i in range(x.size())]
+    except Exception:
+        return list(x)
+
 def rnd():
     return random.getrandbits(63)
 
@@ -88,7 +98,7 @@ def classify_document(doc):
     kind = "doc"
     fname = None
     try:
-        attrs = list(doc.attributes)
+        attrs = jlist(doc.attributes)
     except Exception:
         attrs = []
     for a in attrs:
@@ -251,14 +261,14 @@ class HistoryImporterPlugin(BasePlugin):
             resp, err = call(req)
             if err:
                 raise RuntimeError("чтение истории: %s" % err)
-            for u in list(resp.users):
+            for u in jlist(resp.users):
                 nm = " ".join(
                     p for p in (getattr(u, "first_name", None), getattr(u, "last_name", None)) if p
                 )
                 users[u.id] = nm or str(getattr(u, "username", "") or "")
-            for c in list(resp.chats):
+            for c in jlist(resp.chats):
                 chats[c.id] = getattr(c, "title", "") or ""
-            batch = [m for m in list(resp.messages) if m.id > last_id]
+            batch = [m for m in jlist(resp.messages) if m.id > last_id]
             batch.sort(key=lambda x: x.id)
             if not batch:
                 break
