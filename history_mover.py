@@ -19,7 +19,7 @@ __id__ = "history_mover"
 __name__ = "History Mover"
 __description__ = "Пересылает историю чата в другой чат по порядку, с разделителями дат"
 __author__ = "Leyzyy"
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.3.6"
 
@@ -63,6 +63,7 @@ def day_label(ts):
 
 def call(req, timeout=90, notify=None):
     """Синхронный вызов сырого запроса. Возвращает (ответ, текст_ошибки)."""
+    timeouts = 0
     while True:
         ev = threading.Event()
         box = {}
@@ -74,7 +75,16 @@ def call(req, timeout=90, notify=None):
 
         send_request(req, cb)
         if not ev.wait(timeout):
-            return None, "TIMEOUT"
+            # запрос мог дойти до сервера; повтор с теми же random_id безопасен (без дублей)
+            timeouts += 1
+            if timeouts >= 4:
+                return None, "TIMEOUT"
+            if notify is not None:
+                try:
+                    notify("Нет ответа, повторяю (%d/3)" % timeouts)
+                except Exception:
+                    pass
+            continue
         err = box.get("e")
         if err is not None:
             text = str(getattr(err, "text", err))
