@@ -23,7 +23,7 @@ __id__ = "history_mover"
 __name__ = "History Mover"
 __description__ = "Пересылает историю чата в другой чат по порядку, с разделителями дат"
 __author__ = "Leyzyy"
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.3.6"
 
@@ -32,6 +32,8 @@ __sdk_version__ = ">=1.4.3.6"
 HIDE_AUTHOR_FOR_MY_MESSAGES = True
 # Размер пачки (максимум Telegram за один запрос - 100)
 BATCH = 100
+# Сколько сообщений пересылать за один запрос (меньше - легче ответ при плохой сети)
+FWD_CHUNK = 15
 # Пауза между запросами, секунд
 PAUSE = 1.5
 
@@ -146,7 +148,7 @@ def touch(note=""):
     ACT["note"] = note
 
 
-def call(req, timeout=60, notify=None, alive=None):
+def call(req, timeout=120, notify=None, alive=None):
     """Синхронный вызов сырого запроса. Возвращает (ответ, текст_ошибки).
     alive() -> False прерывает ожидание (для принудительного перезапуска)."""
     timeouts = 0
@@ -551,11 +553,8 @@ class HistoryMoverPlugin(BasePlugin):
                 return
         pf = st.get("pending")
         if pf:
-            if not self.forward(src_peer, dst_peer, pf["ids"], pf["hide"], st, gen, pf["rids"]):
+            if not self.forward_chunked(src_peer, dst_peer, pf["ids"], pf["hide"], st, gen, pf["rids"]):
                 return
-            st["last_id"] = max(st["last_id"], pf["ids"][-1])
-            st["done"] += len(pf["ids"])
-            self.save_state()
 
         while not self.stop_flag and alive():
             req = TLRPC.TL_messages_getHistory()
@@ -591,12 +590,7 @@ class HistoryMoverPlugin(BasePlugin):
             def flush():
                 if not run_ids:
                     return True
-                ok = self.forward(src_peer, dst_peer, list(run_ids), run_hide, st, gen)
-                if ok:
-                    st["last_id"] = run_ids[-1]
-                    st["done"] += len(run_ids)
-                    self.save_state()
-                return ok
+                return self.forward_chunked(src_peer, dst_peer, list(run_ids), run_hide, st, gen)
 
             for m in batch:
                 # служебные (action) и пустые сообщения пропускаем
@@ -637,6 +631,19 @@ class HistoryMoverPlugin(BasePlugin):
 
         if alive():
             self.info("Остановлено. Переслано: %d" % st["done"])
+
+    def forward_chunked(self, src_peer, dst_peer, ids, hide, st, gen, rids=None):
+        """Пересылает небольшими порциями; прогресс сохраняется после каждой."""
+        rids = list(rids) if rids else [rnd() for _ in ids]
+        for k in range(0, len(ids), FWD_CHUNK):
+            c_ids = ids[k:k + FWD_CHUNK]
+            c_rids = rids[k:k + FWD_CHUNK]
+            if not self.forward(src_peer, dst_peer, c_ids, hide, st, gen, c_rids):
+                return False
+            st["last_id"] = max(st["last_id"], c_ids[-1])
+            st["done"] += len(c_ids)
+            self.save_state()
+        return True
 
     def forward(self, src_peer, dst_peer, ids, hide_author, st, gen, rids=None):
         rids = rids or [rnd() for _ in ids]
