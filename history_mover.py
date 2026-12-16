@@ -12,7 +12,7 @@ from org.telegram.tgnet import TLRPC
 from typing import Any, List
 
 from ui.bulletin import BulletinHelper
-from ui.settings import Divider, Header, Text
+from ui.settings import Divider, Header, Input, Switch, Text
 
 try:
     from android_utils import run_on_ui_thread
@@ -23,7 +23,7 @@ __id__ = "history_mover"
 __name__ = "History Mover"
 __description__ = "Пересылает историю чата в другой чат по порядку, с разделителями дат"
 __author__ = "Leyzyy"
-__version__ = "0.5.2"
+__version__ = "0.6.0"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.3.6"
 
@@ -35,7 +35,7 @@ BATCH = 100
 # Сколько сообщений пересылать за один запрос (меньше - легче ответ при плохой сети)
 FWD_CHUNK = 15
 # Пауза между запросами, секунд
-PAUSE = 1.5
+PAUSE = 1.0
 
 MONTHS = [
     "января", "февраля", "марта", "апреля", "мая", "июня",
@@ -148,7 +148,7 @@ def touch(note=""):
     ACT["note"] = note
 
 
-def call(req, timeout=120, notify=None, alive=None):
+def call(req, timeout=120, notify=None, alive=None, stats=None):
     """Синхронный вызов сырого запроса. Возвращает (ответ, текст_ошибки).
     alive() -> False прерывает ожидание (для принудительного перезапуска)."""
     timeouts = 0
@@ -179,6 +179,8 @@ def call(req, timeout=120, notify=None, alive=None):
         if not ev.is_set():
             # запрос мог дойти до сервера; повтор с теми же random_id безопасен (без дублей)
             timeouts += 1
+            if stats is not None:
+                stats["retries"] = timeouts
             plog("!! %s: нет ответа %d сек (попытка %d/4) | %s" % (rname, timeout, timeouts, conn_info()))
             if timeouts >= 4:
                 return None, "TIMEOUT"
@@ -198,6 +200,8 @@ def call(req, timeout=120, notify=None, alive=None):
                     wait = int(text.rsplit("_", 1)[1])
                 except Exception:
                     wait = 30
+                if stats is not None:
+                    stats["flood"] = wait
                 if notify is not None:
                     try:
                         notify("Лимит Telegram: жду %d сек" % wait)
@@ -327,6 +331,7 @@ class HistoryMoverPlugin(BasePlugin):
         self.running = False
         self.last_msg = ""
         self.gen = 0
+        self.auto_chunk = None
         self.progress = self.load_state()
 
         self.add_menu_item(
@@ -378,6 +383,7 @@ class HistoryMoverPlugin(BasePlugin):
             lines.append("Есть недосланная пачка - досылается первой, без дублей")
         if self.running and ACT["t"]:
             lines.append("Тишина: %d сек (%s)" % (int(time.time() - ACT["t"]), ACT["note"] or "-"))
+        lines.append("Размер пачки сейчас: %d (%s)" % (self.chunk_size(), "авто" if self.get_setting("chunk_auto", True) else "вручную"))
         if self.last_msg:
             lines.append("Последнее событие: %s" % self.last_msg)
         return lines
@@ -446,6 +452,13 @@ class HistoryMoverPlugin(BasePlugin):
             items.append(Text(text=line))
         items.append(Text(text="Показать статус сейчас", on_click=self.on_show_status))
         items.append(Divider(text="Чаты выбираются в меню чата: источник и цель"))
+        items.append(Header(text="Размер пачки"))
+        items.append(Switch(key="chunk_auto", text="Подбирать автоматически", default=True,
+                            subtext="Растёт, пока ответы быстрые; падает при таймаутах и медленной сети"))
+        items.append(Input(key="chunk_manual", text="Размер пачки (вручную / старт для авто)", default="15",
+                           subtext="1-100 сообщений за один запрос"))
+        items.append(Input(key="chunk_max", text="Максимум для авто", default="60",
+                           subtext="Выше этого авто-режим не растёт"))
         items.append(Header(text="Диагностика"))
         items.append(Text(text="Связь сейчас: %s" % conn_info()))
         items.append(Text(text="Открыть лог", create_sub_fragment=self.log_subpage))
@@ -650,20 +663,67 @@ class HistoryMoverPlugin(BasePlugin):
         if alive():
             self.info("Остановлено. Переслано: %d" % st["done"])
 
+    def _int_setting(self, key, default, lo=1, hi=100):
+        try:
+            v = int(str(self.get_setting(key, str(default))).strip())
+        except Exception:
+            v = default
+        return max(lo, min(hi, v))
+
+    def chunk_size(self):
+        base = self._int_setting("chunk_manual", FWD_CHUNK)
+        auto = self.get_setting("chunk_auto", True)
+        if not auto:
+            return base
+        if self.auto_chunk is None:
+            self.auto_chunk = base
+        cap = self._int_setting("chunk_max", 60)
+        self.auto_chunk = max(3, min(cap, self.auto_chunk))
+        return self.auto_chunk
+
+    def adapt_chunk(self, elapsed, stats):
+        """Подбор размера пачки: быстро и без повторов - растим, медленно/повторы - уменьшаем."""
+        if not self.get_setting("chunk_auto", True) or self.auto_chunk is None:
+            return
+        old = self.auto_chunk
+        if stats.get("retries"):
+            new = max(3, old // 2)
+        elif stats.get("flood"):
+            new = old  # лимит Telegram от размера пачки не зависит
+        elif elapsed < 6:
+            new = old + max(2, old // 4)
+        elif elapsed > 20:
+            new = max(3, old * 3 // 4)
+        else:
+            new = old
+        cap = self._int_setting("chunk_max", 60)
+        new = max(3, min(cap, new))
+        if new != old:
+            plog("размер пачки %d -> %d (ответ %.1f с, повторов %s)" % (old, new, elapsed, stats.get("retries", 0)))
+        self.auto_chunk = new
+
     def forward_chunked(self, src_peer, dst_peer, ids, hide, st, gen, rids=None):
-        """Пересылает небольшими порциями; прогресс сохраняется после каждой."""
+        """Пересылает порциями (размер подбирается); прогресс сохраняется после каждой."""
         rids = list(rids) if rids else [rnd() for _ in ids]
-        for k in range(0, len(ids), FWD_CHUNK):
-            c_ids = ids[k:k + FWD_CHUNK]
-            c_rids = rids[k:k + FWD_CHUNK]
-            if not self.forward(src_peer, dst_peer, c_ids, hide, st, gen, c_rids):
+        k = 0
+        while k < len(ids):
+            size = self.chunk_size()
+            c_ids = ids[k:k + size]
+            c_rids = rids[k:k + size]
+            stats = {}
+            t0 = time.time()
+            if not self.forward(src_peer, dst_peer, c_ids, hide, st, gen, c_rids, stats):
+                if stats.get("retries") and self.auto_chunk:
+                    self.auto_chunk = max(3, self.auto_chunk // 2)
                 return False
+            self.adapt_chunk(time.time() - t0, stats)
             st["last_id"] = max(st["last_id"], c_ids[-1])
             st["done"] += len(c_ids)
             self.save_state()
+            k += len(c_ids)
         return True
 
-    def forward(self, src_peer, dst_peer, ids, hide_author, st, gen, rids=None):
+    def forward(self, src_peer, dst_peer, ids, hide_author, st, gen, rids=None, stats=None):
         rids = rids or [rnd() for _ in ids]
         st["pending"] = {"ids": list(ids), "rids": list(rids), "hide": bool(hide_author)}
         self.save_state()
@@ -674,7 +734,7 @@ class HistoryMoverPlugin(BasePlugin):
         for i, r in zip(ids, rids):
             req.id.add(Integer(i))
             req.random_id.add(Long(r))
-        resp, err = call(req, notify=self.info, alive=lambda: gen == self.gen)
+        resp, err = call(req, notify=self.info, alive=lambda: gen == self.gen, stats=stats)
         if err:
             if err == "CANCELLED":
                 return False
