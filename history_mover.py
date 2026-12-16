@@ -22,7 +22,7 @@ __id__ = "history_mover"
 __name__ = "History Mover"
 __description__ = "Пересылает историю чата в другой чат по порядку, с разделителями дат"
 __author__ = "Leyzyy"
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.3.6"
 
@@ -64,8 +64,17 @@ def day_label(ts):
     return "📅 %d %s %d, %s" % (t.tm_mday, MONTHS[t.tm_mon - 1], t.tm_year, WEEKDAYS[t.tm_wday])
 
 
-def call(req, timeout=90, notify=None):
-    """Синхронный вызов сырого запроса. Возвращает (ответ, текст_ошибки)."""
+ACT = {"t": 0.0, "note": ""}
+
+
+def touch(note=""):
+    ACT["t"] = time.time()
+    ACT["note"] = note
+
+
+def call(req, timeout=60, notify=None, alive=None):
+    """Синхронный вызов сырого запроса. Возвращает (ответ, текст_ошибки).
+    alive() -> False прерывает ожидание (для принудительного перезапуска)."""
     timeouts = 0
     while True:
         ev = threading.Event()
@@ -76,8 +85,16 @@ def call(req, timeout=90, notify=None):
             box["e"] = error
             ev.set()
 
+        touch("жду ответ Telegram")
         send_request(req, cb)
-        if not ev.wait(timeout):
+        waited = 0
+        while not ev.wait(2):
+            waited += 2
+            if alive is not None and not alive():
+                return None, "CANCELLED"
+            if waited >= timeout:
+                break
+        if not ev.is_set():
             # запрос мог дойти до сервера; повтор с теми же random_id безопасен (без дублей)
             timeouts += 1
             if timeouts >= 4:
@@ -88,6 +105,7 @@ def call(req, timeout=90, notify=None):
                 except Exception:
                     pass
             continue
+        touch("ответ получен")
         err = box.get("e")
         if err is not None:
             text = str(getattr(err, "text", err))
@@ -101,7 +119,12 @@ def call(req, timeout=90, notify=None):
                         notify("Лимит Telegram: жду %d сек" % wait)
                     except Exception:
                         pass
-                time.sleep(wait + 1)
+                end = time.time() + wait + 1
+                while time.time() < end:
+                    touch("лимит Telegram, осталось %d сек" % max(0, int(end - time.time())))
+                    if alive is not None and not alive():
+                        return None, "CANCELLED"
+                    time.sleep(1)
                 continue  # тот же random_id - повтор безопасен
             return None, text
         return box.get("r"), None
@@ -207,6 +230,8 @@ class HistoryMoverPlugin(BasePlugin):
         st = self.progress.setdefault(key, {"last_id": 1, "day": None, "done": 0})
         st["last_id"] = mid
         st["day"] = day_key(date)
+        st.pop("pending", None)
+        st.pop("pending_sep", None)
         self.save_state()
         self.info("Продолжу после этого сообщения. Источник выбран. Теперь «Копирование: всё / продолжить» в меню чата")
 
@@ -216,6 +241,7 @@ class HistoryMoverPlugin(BasePlugin):
         self.stop_flag = False
         self.running = False
         self.last_msg = ""
+        self.gen = 0
         self.progress = self.load_state()
 
         self.add_menu_item(
@@ -263,6 +289,10 @@ class HistoryMoverPlugin(BasePlugin):
                 lines.append("Текущая дата: день %d года %d" % (d[1], d[0]))
         else:
             lines.append("Прогресса для этой пары чатов нет")
+        if st and (st.get("pending") or st.get("pending_sep")):
+            lines.append("Есть недосланная пачка - досылается первой, без дублей")
+        if self.running and ACT["t"]:
+            lines.append("Тишина: %d сек (%s)" % (int(time.time() - ACT["t"]), ACT["note"] or "-"))
         if self.last_msg:
             lines.append("Последнее событие: %s" % self.last_msg)
         return lines
@@ -274,6 +304,9 @@ class HistoryMoverPlugin(BasePlugin):
 
     def on_settings_start(self, view=None):
         self.start(0)
+
+    def on_settings_force(self, view=None):
+        self.start(0, force=True)
 
     def on_settings_stop(self, view=None):
         self.on_stop(None)
@@ -289,6 +322,7 @@ class HistoryMoverPlugin(BasePlugin):
         items.append(Divider(text="Чаты выбираются в меню чата: источник и цель"))
         items.append(Header(text="Управление"))
         items.append(Text(text="Продолжить с последнего сообщения", accent=True, on_click=self.on_settings_start))
+        items.append(Text(text="Перезапустить (если завис)", accent=True, on_click=self.on_settings_force))
         items.append(Text(text="Стоп", on_click=self.on_settings_stop))
         items.append(Text(text="Сбросить прогресс", red=True, on_click=self.on_settings_reset))
         return items
@@ -353,9 +387,10 @@ class HistoryMoverPlugin(BasePlugin):
         self.save_state()
         self.info("Прогресс сброшен")
 
-    def start(self, limit):
-        if self.running:
-            self.info("Копирование уже идёт")
+    def start(self, limit, force=False):
+        if self.running and not force:
+            idle = int(time.time() - ACT["t"]) if ACT["t"] else 0
+            self.info("Копирование уже идёт (тишина %d сек: %s). Если завис - «Перезапустить» в настройках плагина" % (idle, ACT["note"] or "-"))
             return
         if not self.source_id or not self.target_id:
             self.info("Сначала выбери источник и цель (меню чата)")
@@ -364,29 +399,49 @@ class HistoryMoverPlugin(BasePlugin):
             self.info("Источник и цель совпадают")
             return
         self.resolve_target()
+        self.gen += 1  # старый (зависший) поток сам завершится
+        gen = self.gen
         self.stop_flag = False
         self.running = True
-        threading.Thread(target=self.worker, args=(limit,), daemon=True).start()
+        touch("запуск")
+        threading.Thread(target=self.worker, args=(limit, gen), daemon=True).start()
 
     # ---------- основная работа ----------
-    def worker(self, limit):
+    def worker(self, limit, gen):
         try:
-            self.run(limit)
+            self.run(limit, gen)
         except Exception as e:
-            self.info("Ошибка: %s" % e)
+            if gen == self.gen:
+                self.info("Ошибка: %s" % e)
         finally:
-            self.running = False
+            if gen == self.gen:
+                self.running = False
+                touch("остановлено")
 
-    def run(self, limit):
+    def run(self, limit, gen):
         mc = get_messages_controller()
         src_peer = mc.getInputPeer(self.source_id)
         dst_peer = mc.getInputPeer(self.target_id)
         key = (self.source_id, self.target_id)
         st = self.progress.setdefault(key, {"last_id": 1, "day": None, "done": 0})
+        alive = lambda: gen == self.gen
         sent_now = 0
         self.info("Старт. Уже переслано ранее: %d" % st["done"])
 
-        while not self.stop_flag:
+        # недоделанное с прошлого раза (с теми же random_id - дублей не будет)
+        ps = st.get("pending_sep")
+        if ps:
+            if not self.send_separator(dst_peer, ps["text"], st, gen, ps["rid"], ps["day"]):
+                return
+        pf = st.get("pending")
+        if pf:
+            if not self.forward(src_peer, dst_peer, pf["ids"], pf["hide"], st, gen, pf["rids"]):
+                return
+            st["last_id"] = max(st["last_id"], pf["ids"][-1])
+            st["done"] += len(pf["ids"])
+            self.save_state()
+
+        while not self.stop_flag and alive():
             req = TLRPC.TL_messages_getHistory()
             req.peer = src_peer
             req.offset_id = st["last_id"]
@@ -396,9 +451,10 @@ class HistoryMoverPlugin(BasePlugin):
             req.max_id = 0
             req.min_id = 0
             req.hash = 0
-            resp, err = call(req)
+            resp, err = call(req, notify=self.info, alive=alive)
             if err:
-                self.info("Не удалось прочитать историю: %s" % err)
+                if err != "CANCELLED":
+                    self.info("Не удалось прочитать историю: %s" % err)
                 return
 
             batch = []
@@ -419,7 +475,7 @@ class HistoryMoverPlugin(BasePlugin):
             def flush():
                 if not run_ids:
                     return True
-                ok = self.forward(src_peer, dst_peer, run_ids, run_hide)
+                ok = self.forward(src_peer, dst_peer, list(run_ids), run_hide, st, gen)
                 if ok:
                     st["last_id"] = run_ids[-1]
                     st["done"] += len(run_ids)
@@ -435,13 +491,13 @@ class HistoryMoverPlugin(BasePlugin):
                     break
 
                 dk = day_key(m.date)
-                if dk != st["day"]:
+                cur_day = tuple(st["day"]) if st["day"] else None
+                if dk != cur_day:
                     if not flush():
                         return
                     run_ids = []
-                    if not self.send_separator(dst_peer, day_label(m.date)):
+                    if not self.send_separator(dst_peer, day_label(m.date), st, gen, None, dk):
                         return
-                    st["day"] = dk
 
                 hide = bool(HIDE_AUTHOR_FOR_MY_MESSAGES and m.out)
                 if run_ids and hide != run_hide:
@@ -460,38 +516,54 @@ class HistoryMoverPlugin(BasePlugin):
             st["last_id"] = max(st["last_id"], batch_max)
             self.save_state()
             self.info("Переслано: %d" % st["done"])
+            touch("пауза")
             time.sleep(PAUSE)
 
-        self.info("Остановлено. Переслано: %d" % st["done"])
+        if alive():
+            self.info("Остановлено. Переслано: %d" % st["done"])
 
-    def forward(self, src_peer, dst_peer, ids, hide_author):
+    def forward(self, src_peer, dst_peer, ids, hide_author, st, gen, rids=None):
+        rids = rids or [rnd() for _ in ids]
+        st["pending"] = {"ids": list(ids), "rids": list(rids), "hide": bool(hide_author)}
+        self.save_state()
         req = TLRPC.TL_messages_forwardMessages()
         req.from_peer = src_peer
         req.to_peer = dst_peer
         req.drop_author = hide_author
-        for i in ids:
+        for i, r in zip(ids, rids):
             req.id.add(Integer(i))
-            req.random_id.add(Long(rnd()))
-        resp, err = call(req, notify=self.info)
+            req.random_id.add(Long(r))
+        resp, err = call(req, notify=self.info, alive=lambda: gen == self.gen)
         if err:
+            if err == "CANCELLED":
+                return False
             if "FORWARDS_RESTRICTED" in err:
                 self.info("В источнике запрещена пересылка (защищённый контент)")
             else:
                 self.info("Ошибка пересылки: %s" % err)
             return False
         apply_updates(resp)
+        st.pop("pending", None)
+        self.save_state()
         time.sleep(PAUSE)
         return True
 
-    def send_separator(self, dst_peer, text):
+    def send_separator(self, dst_peer, text, st, gen, rid, day):
+        rid = rid or rnd()
+        st["pending_sep"] = {"text": text, "rid": rid, "day": list(day) if day else None}
+        self.save_state()
         req = TLRPC.TL_messages_sendMessage()
         req.peer = dst_peer
         req.message = text
-        req.random_id = rnd()
-        resp, err = call(req, notify=self.info)
+        req.random_id = rid
+        resp, err = call(req, notify=self.info, alive=lambda: gen == self.gen)
         if err:
-            self.info("Ошибка отправки разделителя: %s" % err)
+            if err != "CANCELLED":
+                self.info("Ошибка отправки разделителя: %s" % err)
             return False
         apply_updates(resp)
+        st["day"] = tuple(day) if day else None
+        st.pop("pending_sep", None)
+        self.save_state()
         time.sleep(PAUSE)
         return True
