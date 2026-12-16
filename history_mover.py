@@ -3,6 +3,7 @@ import os
 import random
 import threading
 import time
+import traceback
 
 from base_plugin import BasePlugin, MenuItemData, MenuItemType
 from client_utils import get_messages_controller, send_request
@@ -22,7 +23,7 @@ __id__ = "history_mover"
 __name__ = "History Mover"
 __description__ = "Пересылает историю чата в другой чат по порядку, с разделителями дат"
 __author__ = "Leyzyy"
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.3.6"
 
@@ -64,6 +65,79 @@ def day_label(ts):
     return "📅 %d %s %d, %s" % (t.tm_mday, MONTHS[t.tm_mon - 1], t.tm_year, WEEKDAYS[t.tm_wday])
 
 
+LOG_BUF = []
+LOG_LOCK = threading.Lock()
+LOG_MAX_MEM = 400
+
+
+def log_path():
+    try:
+        from org.telegram.messenger import ApplicationLoader
+        d = str(ApplicationLoader.applicationContext.getFilesDir().getAbsolutePath())
+    except Exception:
+        import tempfile
+        d = tempfile.gettempdir()
+    return os.path.join(d, "history_mover.log")
+
+
+def plog(msg):
+    line = "%s %s" % (time.strftime("%d.%m %H:%M:%S"), msg)
+    with LOG_LOCK:
+        LOG_BUF.append(line)
+        if len(LOG_BUF) > LOG_MAX_MEM:
+            del LOG_BUF[:100]
+        try:
+            fp = log_path()
+            if os.path.exists(fp) and os.path.getsize(fp) > 300000:
+                with open(fp, "r", encoding="utf-8") as f:
+                    keep = f.readlines()[-1000:]
+                with open(fp, "w", encoding="utf-8") as f:
+                    f.writelines(keep)
+            with open(fp, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
+
+
+def read_log(n=0):
+    try:
+        with open(log_path(), "r", encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except Exception:
+        lines = list(LOG_BUF)
+    return lines[-n:] if n else lines
+
+
+CONN_NAMES = {1: "ждёт сеть", 2: "подключается", 3: "подключено", 4: "подключается к прокси", 5: "обновляется"}
+
+
+def conn_info():
+    """Состояние соединения Telegram и прокси - главное для диагностики."""
+    out = []
+    try:
+        from org.telegram.tgnet import ConnectionsManager
+        from org.telegram.messenger import UserConfig
+        st = int(ConnectionsManager.getInstance(UserConfig.selectedAccount).getConnectionState())
+        out.append("связь=%s(%d)" % (CONN_NAMES.get(st, "?"), st))
+    except Exception as e:
+        out.append("связь=?(%s)" % e)
+    try:
+        from org.telegram.messenger import SharedConfig
+        if SharedConfig.isProxyEnabled():
+            pr = SharedConfig.currentProxy
+            out.append("прокси=%s:%s" % (pr.address, pr.port))
+        else:
+            out.append("прокси=выкл")
+    except Exception as e:
+        out.append("прокси=?(%s)" % e)
+    try:
+        from org.telegram.messenger import ApplicationLoader
+        out.append("сеть=%s" % ("есть" if ApplicationLoader.isNetworkOnline() else "НЕТ"))
+    except Exception:
+        pass
+    return ", ".join(out)
+
+
 ACT = {"t": 0.0, "note": ""}
 
 
@@ -76,6 +150,9 @@ def call(req, timeout=60, notify=None, alive=None):
     """Синхронный вызов сырого запроса. Возвращает (ответ, текст_ошибки).
     alive() -> False прерывает ожидание (для принудительного перезапуска)."""
     timeouts = 0
+    rname = type(req).__name__
+    t0 = time.time()
+    plog("-> %s | %s" % (rname, conn_info()))
     while True:
         ev = threading.Event()
         box = {}
@@ -90,13 +167,17 @@ def call(req, timeout=60, notify=None, alive=None):
         waited = 0
         while not ev.wait(2):
             waited += 2
+            if waited % 20 == 0:
+                plog("   жду ответ %s уже %d сек | %s" % (rname, waited, conn_info()))
             if alive is not None and not alive():
+                plog("   %s отменён (перезапуск)" % rname)
                 return None, "CANCELLED"
             if waited >= timeout:
                 break
         if not ev.is_set():
             # запрос мог дойти до сервера; повтор с теми же random_id безопасен (без дублей)
             timeouts += 1
+            plog("!! %s: нет ответа %d сек (попытка %d/4) | %s" % (rname, timeout, timeouts, conn_info()))
             if timeouts >= 4:
                 return None, "TIMEOUT"
             if notify is not None:
@@ -109,6 +190,7 @@ def call(req, timeout=60, notify=None, alive=None):
         err = box.get("e")
         if err is not None:
             text = str(getattr(err, "text", err))
+            plog("<- %s ОШИБКА %s (%d мс)" % (rname, text, int((time.time() - t0) * 1000)))
             if text.startswith("FLOOD_WAIT_"):
                 try:
                     wait = int(text.rsplit("_", 1)[1])
@@ -127,6 +209,7 @@ def call(req, timeout=60, notify=None, alive=None):
                     time.sleep(1)
                 continue  # тот же random_id - повтор безопасен
             return None, text
+        plog("<- %s ok (%d мс)" % (rname, int((time.time() - t0) * 1000)))
         return box.get("r"), None
 
 
@@ -302,6 +385,30 @@ class HistoryMoverPlugin(BasePlugin):
         text = "\n".join(self.status_lines())
         self.info(text)
 
+    def log_subpage(self) -> List[Any]:
+        lines = read_log(80)
+        if not lines:
+            return [Text(text="Лог пуст")]
+        return [Header(text="Последние %d строк (новые внизу)" % len(lines))] + [Text(text=l) for l in lines]
+
+    def on_copy_log(self, view=None):
+        text = "\n".join(read_log(300))
+        try:
+            from org.telegram.messenger import AndroidUtilities
+            AndroidUtilities.addToClipboard(text)
+            self.info("Лог скопирован (%d строк). Вставь его мне в чат" % len(read_log(300)))
+        except Exception as e:
+            self.info("Не удалось скопировать: %s" % e)
+
+    def on_clear_log(self, view=None):
+        try:
+            with LOG_LOCK:
+                del LOG_BUF[:]
+                open(log_path(), "w").close()
+        except Exception:
+            pass
+        self.info("Лог очищен")
+
     def on_settings_start(self, view=None):
         self.start(0)
 
@@ -320,6 +427,11 @@ class HistoryMoverPlugin(BasePlugin):
             items.append(Text(text=line))
         items.append(Text(text="Показать статус сейчас", on_click=self.on_show_status))
         items.append(Divider(text="Чаты выбираются в меню чата: источник и цель"))
+        items.append(Header(text="Диагностика"))
+        items.append(Text(text="Связь сейчас: %s" % conn_info()))
+        items.append(Text(text="Открыть лог", create_sub_fragment=self.log_subpage))
+        items.append(Text(text="Скопировать лог", on_click=self.on_copy_log))
+        items.append(Text(text="Очистить лог", on_click=self.on_clear_log))
         items.append(Header(text="Управление"))
         items.append(Text(text="Продолжить с последнего сообщения", accent=True, on_click=self.on_settings_start))
         items.append(Text(text="Перезапустить (если завис)", accent=True, on_click=self.on_settings_force))
@@ -330,6 +442,7 @@ class HistoryMoverPlugin(BasePlugin):
     # ---------- утилиты ----------
     def info(self, text):
         self.log(text)
+        plog("ИНФО: %s" % text.replace("\n", " | "))
         self.last_msg = "%s %s" % (time.strftime("%H:%M:%S"), text)
         try:
             self.save_state()
@@ -379,6 +492,7 @@ class HistoryMoverPlugin(BasePlugin):
         self.start(0)
 
     def on_stop(self, ctx):
+        plog("СТОП нажат")
         self.stop_flag = True
         self.info("Останавливаю после текущей пачки...")
 
@@ -404,6 +518,7 @@ class HistoryMoverPlugin(BasePlugin):
         self.stop_flag = False
         self.running = True
         touch("запуск")
+        plog("СТАРТ gen=%d limit=%d force=%s src=%s dst=%s | %s" % (gen, limit, force, self.source_id, self.target_id, conn_info()))
         threading.Thread(target=self.worker, args=(limit, gen), daemon=True).start()
 
     # ---------- основная работа ----------
@@ -411,6 +526,7 @@ class HistoryMoverPlugin(BasePlugin):
         try:
             self.run(limit, gen)
         except Exception as e:
+            plog("ИСКЛЮЧЕНИЕ: %s\n%s" % (e, traceback.format_exc()))
             if gen == self.gen:
                 self.info("Ошибка: %s" % e)
         finally:
