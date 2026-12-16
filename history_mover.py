@@ -23,7 +23,7 @@ __id__ = "history_mover"
 __name__ = "History Mover"
 __description__ = "Пересылает историю чата в другой чат по порядку, с разделителями дат"
 __author__ = "Leyzyy"
-__version__ = "0.5.1"
+__version__ = "0.5.2"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.3.6"
 
@@ -417,6 +417,23 @@ class HistoryMoverPlugin(BasePlugin):
     def on_settings_force(self, view=None):
         self.start(0, force=True)
 
+    def on_drop_pending(self, view=None):
+        """Забыть недосланную пачку; следующий запуск берёт новые сообщения после last_id."""
+        key = (self.source_id, self.target_id)
+        st = self.progress.get(key)
+        if not st:
+            self.info("Нет прогресса для этой пары чатов")
+            return
+        had = bool(st.get("pending") or st.get("pending_sep"))
+        if st.get("pending"):
+            plog("ОТБРОШЕНА пачка: ids %s..%s (%d шт.)" % (st["pending"]["ids"][0], st["pending"]["ids"][-1], len(st["pending"]["ids"])))
+        if st.get("pending_sep"):
+            plog("ОТБРОШЕН разделитель: %s" % st["pending_sep"].get("text"))
+        st.pop("pending", None)
+        st.pop("pending_sep", None)
+        self.save_state()
+        self.info("Недосланная пачка сброшена" if had else "Недосланной пачки не было")
+
     def on_settings_stop(self, view=None):
         self.on_stop(None)
 
@@ -437,6 +454,7 @@ class HistoryMoverPlugin(BasePlugin):
         items.append(Header(text="Управление"))
         items.append(Text(text="Продолжить с последнего сообщения", accent=True, on_click=self.on_settings_start))
         items.append(Text(text="Перезапустить (если завис)", accent=True, on_click=self.on_settings_force))
+        items.append(Text(text="Сбросить недосланную пачку", on_click=self.on_drop_pending))
         items.append(Text(text="Стоп", on_click=self.on_settings_stop))
         items.append(Text(text="Сбросить прогресс", red=True, on_click=self.on_settings_reset))
         return items
